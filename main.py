@@ -1,10 +1,15 @@
 import os
 import sys
 import logging
+import math
 
 import torch
+import numpy as np
+import matplotlib.pyplot as plt
 from datasets import load_dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer
+
+device = "cuda"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -14,10 +19,15 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-MODEL_ID = os.environ.get("MODEL_ID", "qwen/qwen3-8b")
+MODEL_ID = os.environ.get("MODEL_ID", "qwen/qwen3-14b")
 MAX_TOKENS = int(os.environ.get("MAX_TOKENS", "100000"))
+OUTFILE = os.environ.get("OUTFILE", "results.txt")
+OUT_PLOT_ABLATED = os.environ.get("OUT_PLOT_ABLATED", "results_heatmap_ablated.png")
+OUT_PLOT_RETRAINED = os.environ.get("OUT_PLOT_RETRAINED", "results_heatmap_retrained.png")
+ABLATE_EVERY = int(os.environ.get("ABLATE_EVERY", "4"))
+MAX_BLOCK_SIZE = int(os.environ.get("MAX_BLOCK_SIZE", "2048"))
 SEED = int(os.environ.get("SEED", "1234"))
-LR = float(os.environ.get("LR", "0.001"))
+LR = float(os.environ.get("LR", "0.025"))
 OBJECTS = ("mlp", "attn_up", "attn_down")
 
 
@@ -128,7 +138,7 @@ def restore_params(saved):
 
 def load_wikitext_tokens(tokenizer, max_tokens):
     dataset = load_dataset(
-        "wikitext",
+        "Salesforce/wikitext",
         "wikitext-103-raw-v1",
         split="train",
         streaming=True,
@@ -150,14 +160,8 @@ def load_wikitext_tokens(tokenizer, max_tokens):
         ids.extend(tokens)
     if len(ids) != max_tokens:
         raise ValueError(f"Only collected {len(ids)} tokens")
+    # Keep tokens on CPU to avoid large GPU allocations for long sequences.
     return torch.tensor(ids[:max_tokens], dtype=torch.long)
-
-
-def get_input_device(model):
-    try:
-        return model.get_input_embeddings().weight.device
-    except Exception:
-        return next(model.parameters()).device
 
 
 def total_tokens_for_length(n, block_size):
@@ -171,7 +175,7 @@ def total_tokens_for_length(n, block_size):
 
 
 @torch.no_grad()
-def compute_nll(model, input_ids, block_size, device):
+def compute_nll(model, input_ids, block_size):
     total_nll = 0.0
     n = input_ids.numel()
     for start in range(0, n - 1, block_size):
@@ -186,7 +190,7 @@ def compute_nll(model, input_ids, block_size, device):
     return total_nll / total_tokens
 
 
-def compute_nll_and_grads(model, input_ids, block_size, device, params):
+def compute_nll_and_grads(model, input_ids, block_size, params):
     total_nll = 0.0
     n = input_ids.numel()
     total_tokens = total_tokens_for_length(n, block_size)
@@ -227,15 +231,19 @@ def sgd_step_masked(saved, lr):
                 continue
             param[mask] -= lr * param.grad[mask]
 
+def nll_to_ppl(nll):
+    return math.exp(nll)
 
-def format_grid(results, objects):
-    headers = ["layer"]
+
+def format_grid(results, objects, baseline_ppl):
+    headers = ["layer", "baseline_ppl"]
     for obj in objects:
         headers.append(f"{obj}_ablated")
         headers.append(f"{obj}_retrained")
     rows = []
-    for layer_idx in range(len(results)):
+    for layer_idx in sorted(results.keys()):
         row = [str(layer_idx)]
+        row.append(f"{baseline_ppl:.6f}")
         for obj in objects:
             row.append(f"{results[layer_idx][obj]['ablated']:.6f}")
             row.append(f"{results[layer_idx][obj]['retrained']:.6f}")
@@ -253,18 +261,42 @@ def format_grid(results, objects):
 
 
 def load_model(model_id):
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    dtype = torch.float16 if device == "cuda" else torch.float32
-    kwargs = {"torch_dtype": dtype, "low_cpu_mem_usage": True}
-    if device == "cuda":
-        try:
-            import accelerate  # noqa: F401
-
-            return AutoModelForCausalLM.from_pretrained(model_id, device_map="auto", **kwargs)
-        except ImportError:
-            pass
+    kwargs = {"dtype": torch.bfloat16, "device_map": device}
     model = AutoModelForCausalLM.from_pretrained(model_id, **kwargs)
-    return model.to(device)
+    model.to(device)
+    return model
+
+def build_heatmaps(results, objects, baseline_ppl):
+    rows = sorted(results.keys())
+    col_labels = [obj for obj in objects]
+    ablated_data = np.zeros((len(rows), len(col_labels)), dtype=np.float32)
+    retrained_data = np.zeros((len(rows), len(col_labels)), dtype=np.float32)
+    for i, layer_idx in enumerate(rows):
+        for col, obj in enumerate(objects):
+            ablated_ppl = results[layer_idx][obj]["ablated"]
+            retrained_ppl = results[layer_idx][obj]["retrained"]
+            ablated_pct = (ablated_ppl - baseline_ppl) / baseline_ppl * 100.0
+            retrained_pct = (retrained_ppl - ablated_ppl) / ablated_ppl * 100.0
+            ablated_data[i, col] = ablated_pct
+            retrained_data[i, col] = retrained_pct
+    return rows, col_labels, ablated_data, retrained_data
+
+
+def plot_heatmap(rows, col_labels, data, outfile, title, cbar_label, cmap="plasma", vmin=None, vmax=None):
+    fig, ax = plt.subplots(figsize=(max(6, 0.6 * len(col_labels)), max(4, 0.35 * len(rows))))
+    im = ax.imshow(data, aspect="auto", cmap=cmap, vmin=vmin, vmax=vmax)
+    ax.set_xticks(range(len(col_labels)))
+    ax.set_xticklabels(col_labels, rotation=45, ha="right")
+    ax.set_yticks(range(len(rows)))
+    ax.set_yticklabels([str(r) for r in rows])
+    ax.set_xlabel("Ablation")
+    ax.set_ylabel("Layer")
+    ax.set_title(title)
+    cbar = fig.colorbar(im, ax=ax)
+    cbar.set_label(cbar_label)
+    fig.tight_layout()
+    fig.savefig(outfile, dpi=150)
+    plt.close(fig)
 
 
 def main():
@@ -274,10 +306,10 @@ def main():
         )
         logger.info("Loading tokenizer...")
         tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, use_fast=True)
+        # Removed device argument, not supported for tokenizer
 
         logger.info("Loading model...")
         model = load_model(MODEL_ID)
-        model.eval()
         model.config.use_cache = False
 
         logger.info("Loading dataset...")
@@ -285,33 +317,80 @@ def main():
         logger.info(f"Loaded {len(input_ids)} tokens.")
 
         max_pos = getattr(model.config, "max_position_embeddings", 2048) or 2048
-        block_size = int(os.environ.get("BLOCK_SIZE", max_pos))
-        block_size = max(2, min(block_size, input_ids.numel()))
-        device = get_input_device(model)
+        default_block = min(max_pos, MAX_BLOCK_SIZE)
+        block_size = int(os.environ.get("BLOCK_SIZE", default_block))
+        block_size = max(2, min(block_size, MAX_BLOCK_SIZE, input_ids.numel()))
 
         layers = get_layers(model)
         hidden_size = getattr(model.config, "hidden_size", None) or getattr(model.config, "d_model", None)
 
-        logger.info(f"Starting analysis on {len(layers)} layers...")
+        logger.info(f"Starting analysis on {len(layers)} layers (ablating every {ABLATE_EVERY}).")
 
-        results = {i: {} for i in range(len(layers))}
+        logger.info("Computing baseline (unmodified) NLL...")
+        baseline_nll = compute_nll(model, input_ids, block_size)
+        baseline_ppl = nll_to_ppl(baseline_nll)
+        logger.info(f"baseline_nll={baseline_nll:.6f} baseline_ppl={baseline_ppl:.6f}")
+
+        results = {i: {} for i in range(len(layers)) if i % ABLATE_EVERY == 0}
         for layer_idx, layer in enumerate(layers):
+            if layer_idx % ABLATE_EVERY != 0:
+                continue
             for obj_idx, obj in enumerate(OBJECTS):
                 params = params_for_object(layer, obj, hidden_size)
                 saved = randomize_half(params, SEED + layer_idx * 10 + obj_idx)
                 orig_requires = set_requires_grad(model, params)
-                ablated_nll = compute_nll_and_grads(model, input_ids, block_size, device, params)
+                ablated_nll = compute_nll_and_grads(model, input_ids, block_size, params)
                 sgd_step_masked(saved, LR)
                 restore_requires_grad(orig_requires)
-                retrained_nll = compute_nll(model, input_ids, block_size, device)
+                retrained_nll = compute_nll(model, input_ids, block_size)
                 restore_params(saved)
-                results[layer_idx][obj] = {"ablated": ablated_nll, "retrained": retrained_nll}
+                results[layer_idx][obj] = {
+                    "ablated": nll_to_ppl(ablated_nll),
+                    "retrained": nll_to_ppl(retrained_nll),
+                }
                 logger.info(
-                    f"layer {layer_idx} {obj} ablated={ablated_nll:.6f} retrained={retrained_nll:.6f}"
+                    f"layer {layer_idx} {obj} ablated_ppl={results[layer_idx][obj]['ablated']:.6f} "
+                    f"retrained_ppl={results[layer_idx][obj]['retrained']:.6f}"
                 )
 
+        output = []
+        output.append(f"MODEL_ID={MODEL_ID}")
+        output.append(f"MAX_TOKENS={MAX_TOKENS}")
+        output.append(f"BLOCK_SIZE={block_size}")
+        output.append(f"MAX_BLOCK_SIZE={MAX_BLOCK_SIZE}")
+        output.append(f"SEED={SEED}")
+        output.append(f"LR={LR}")
+        output.append(f"ABLATE_EVERY={ABLATE_EVERY}")
+        output.append(f"baseline_ppl={baseline_ppl:.6f}")
+        output.append("")
+        output.append(format_grid(results, OBJECTS, baseline_ppl))
+        output_text = "\n".join(output)
+
         logger.info("Processing complete. Results:")
-        print(format_grid(results, OBJECTS))
+        print(output_text)
+        with open(OUTFILE, "w", encoding="utf-8") as handle:
+            handle.write(output_text + "\n")
+        logger.info(f"Wrote results to {OUTFILE}")
+
+        rows, col_labels, ablated_data, retrained_data = build_heatmaps(results, OBJECTS, baseline_ppl)
+        plot_heatmap(
+            rows,
+            col_labels,
+            ablated_data,
+            OUT_PLOT_ABLATED,
+            "Ablated vs Baseline",
+            "% change in perplexity vs baseline",
+        )
+        logger.info(f"Wrote heatmap to {OUT_PLOT_ABLATED}")
+        plot_heatmap(
+            rows,
+            col_labels,
+            retrained_data,
+            OUT_PLOT_RETRAINED,
+            "Retrained vs Ablated",
+            "% change in perplexity vs ablated",
+        )
+        logger.info(f"Wrote heatmap to {OUT_PLOT_RETRAINED}")
 
     except Exception:
         logger.exception("An unexpected error occurred")
